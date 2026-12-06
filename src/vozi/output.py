@@ -12,6 +12,7 @@ import logging
 import os
 import struct
 import subprocess
+import threading
 import time
 
 log = logging.getLogger(__name__)
@@ -19,6 +20,10 @@ log = logging.getLogger(__name__)
 UINPUT = "/dev/uinput"
 EV_SYN, EV_KEY, SYN_REPORT = 0x00, 0x01, 0x00
 KEY_CODES = {"ctrl": 29, "shift": 42, "alt": 56, "super": 125, "insert": 110, "v": 47}
+
+PASTE_DELAY_S = 0.12
+CLIPBOARD_RESTORE_DELAY_S = 0.8
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
 # ioctl de <linux/uinput.h>
 UI_SET_EVBIT = 0x40045564
@@ -41,7 +46,8 @@ class VirtualKeyboard:
         self.fd = os.open(UINPUT, os.O_WRONLY | os.O_NONBLOCK)
         try:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
-            for code in KEY_CODES.values():
+            # Declarar teclas estándar (1..127) para que udev/libinput lo clasifique como ID_INPUT_KEYBOARD=1.
+            for code in set(range(1, 128)) | set(KEY_CODES.values()):
                 fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
             setup = struct.pack("HHHH80sI", BUS_VIRTUAL, 0x1209, 0x5770, 1, b"Vozi virtual keyboard", 0)
             fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
@@ -77,6 +83,51 @@ def paste_available() -> bool:
     return os.access(UINPUT, os.W_OK)
 
 
+def snapshot_clipboard() -> tuple[str, bytes] | None:
+    """Guarda el contenido actual del portapapeles (texto o PNG) para restaurarlo tras pegar."""
+    try:
+        types_proc = subprocess.run(
+            ["wl-paste", "--list-types"], check=False, capture_output=True, text=True, timeout=0.5
+        )
+        if types_proc.returncode != 0 or not types_proc.stdout.strip():
+            return None
+        available = {line.strip() for line in types_proc.stdout.splitlines() if line.strip()}
+        mime = next(
+            (candidate for candidate in ("text/plain;charset=utf-8", "text/plain", "image/png") if candidate in available),
+            None,
+        )
+        if mime is None:
+            return None
+        data_proc = subprocess.run(
+            ["wl-paste", "--no-newline", "--type", mime], check=False, capture_output=True, timeout=0.5
+        )
+        if data_proc.returncode != 0:
+            return None
+        data = data_proc.stdout
+        if 0 < len(data) <= MAX_SNAPSHOT_BYTES:
+            return (mime, data)
+    except (OSError, subprocess.SubprocessError) as e:
+        log.debug("No se pudo guardar el portapapeles previo: %s", e)
+    return None
+
+
+def _restore_clipboard(saved: tuple[str, bytes], expected_text: str) -> None:
+    try:
+        time.sleep(CLIPBOARD_RESTORE_DELAY_S)
+        cur = subprocess.run(
+            ["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"],
+            check=False,
+            capture_output=True,
+            timeout=0.5,
+        )
+        if cur.returncode != 0 or cur.stdout != expected_text.encode():
+            return
+        mime, data = saved
+        copy(data, primary=False, mime=mime)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+        log.debug("No se pudo restaurar el portapapeles: %s", e)
+
+
 class Output:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -95,11 +146,15 @@ class Output:
         pasting = self.keyboard is not None
         if pasting:
             text += " "  # para que dictados seguidos no queden pegados entre sí
+        saved = snapshot_clipboard() if (pasting and getattr(self.cfg, "restore_clipboard", False)) else None
         # Shift+Insert pega la selección PRIMARY en terminales y CLIPBOARD en el resto:
         # se llenan ambas con el mismo texto para que funcione en cualquier ventana.
         copy(text, primary=pasting and KEY_CODES["insert"] in self.keys)
         if pasting:
+            time.sleep(PASTE_DELAY_S)
             self.keyboard.press(self.keys)
+            if saved is not None:
+                threading.Thread(target=_restore_clipboard, args=(saved, text), daemon=True).start()
         return pasting
 
     def close(self) -> None:
@@ -108,16 +163,20 @@ class Output:
             self.keyboard = None
 
 
-def copy(text: str, primary: bool = False) -> None:
+def copy(text: str | bytes, primary: bool = False, mime: str = "text/plain;charset=utf-8") -> None:
     # wl-copy deja un proceso hijo sirviendo el portapapeles: no se le pasan pipes de
     # salida porque el hijo los heredaría y esperar su EOF bloquearía para siempre.
-    data = text.encode()
+    # Se ejecutan en serie para que en compositores sin data-control (GNOME) no compitan por el foco.
+    data = text if isinstance(text, bytes) else text.encode()
     targets = [[]] + ([["--primary"]] if primary else [])
-    procs = [subprocess.Popen(["wl-copy", "--type", "text/plain;charset=utf-8", *extra], stdin=subprocess.PIPE,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for extra in targets]
-    for p in procs:
+    for extra in targets:
+        p = subprocess.Popen(
+            ["wl-copy", "--type", mime, *extra],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         p.stdin.write(data)
         p.stdin.close()
-    for p in procs:
         if p.wait(timeout=5):
             raise RuntimeError(f"wl-copy falló (código {p.returncode})")

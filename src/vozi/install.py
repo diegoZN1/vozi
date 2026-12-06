@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -45,7 +46,8 @@ def install_service() -> None:
 [Unit]
 Description=Vozi: dictado por voz
 PartOf=graphical-session.target
-After=graphical-session.target pipewire.service
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
 
 [Service]
 Type=simple
@@ -90,40 +92,60 @@ def _schema(path: str) -> str:
 
 def install_shortcuts(keys: dict[str, str]) -> list[str]:
     """keys: {'toggle': 'F8', 'stop': 'F9'}; una tecla vacía omite ese atajo. Devuelve avisos."""
-    remove_shortcuts()
-    paths = _custom_list()
-    warnings = []
-    taken = {}
-    for p in paths:
-        try:
-            binding = _gsettings("get", _schema(p), "binding").strip("'")
-            taken[binding] = _gsettings("get", _schema(p), "name").strip("'")
-        except subprocess.CalledProcessError:
-            pass
     exe = executable()
-    for sid, key in keys.items():
-        if not key:
-            continue
-        name, cmd = SHORTCUTS[sid]
-        if key in taken:
-            warnings.append(f"{key} ya lo usa el atajo '{taken[key]}'; revisa Configuración > Teclado.")
-        path = f"{KEYBINDING_DIR}vozi-{sid}/"
-        _gsettings("set", _schema(path), "name", name)
-        _gsettings("set", _schema(path), "command", f"{exe} {cmd}")
-        _gsettings("set", _schema(path), "binding", key)
-        paths.append(path)
-    _set_custom_list(paths)
-    return warnings
+    if not shutil.which("gsettings"):
+        return [
+            (
+                f"gsettings no está disponible (escritorio distinto de GNOME). "
+                f"Asigna un atajo manual en KDE/Hyprland/Sway a: {exe} toggle"
+            )
+        ]
+    try:
+        remove_shortcuts()
+        paths = _custom_list()
+        warnings = []
+        taken = {}
+        for p in paths:
+            try:
+                binding = _gsettings("get", _schema(p), "binding").strip("'")
+                taken[binding] = _gsettings("get", _schema(p), "name").strip("'")
+            except subprocess.CalledProcessError:
+                pass
+        for sid, key in keys.items():
+            if not key:
+                continue
+            name, cmd = SHORTCUTS[sid]
+            if key in taken:
+                warnings.append(f"{key} ya lo usa el atajo '{taken[key]}'; revisa Configuración > Teclado.")
+            path = f"{KEYBINDING_DIR}vozi-{sid}/"
+            _gsettings("set", _schema(path), "name", name)
+            _gsettings("set", _schema(path), "command", f"{exe} {cmd}")
+            _gsettings("set", _schema(path), "binding", key)
+            paths.append(path)
+        _set_custom_list(paths)
+        return warnings
+    except (FileNotFoundError, subprocess.CalledProcessError) as e:
+        return [
+            (
+                f"No se pudieron configurar los atajos de GNOME ({e}). "
+                f"Asigna un atajo manual en tu escritorio a: {exe} toggle"
+            )
+        ]
 
 
 def remove_shortcuts() -> None:
-    paths = _custom_list()
-    ours = [p for p in paths if p.startswith(f"{KEYBINDING_DIR}vozi-")]
-    for p in ours:
-        for key in ("name", "command", "binding"):
-            subprocess.run(["gsettings", "reset", _schema(p), key], capture_output=True)
-    if ours:
-        _set_custom_list([p for p in paths if p not in ours])
+    if not shutil.which("gsettings"):
+        return
+    try:
+        paths = _custom_list()
+        ours = [p for p in paths if p.startswith(f"{KEYBINDING_DIR}vozi-")]
+        for p in ours:
+            for key in ("name", "command", "binding"):
+                subprocess.run(["gsettings", "reset", _schema(p), key], check=False, capture_output=True)
+        if ours:
+            _set_custom_list([p for p in paths if p not in ours])
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        pass
 
 
 # --- permiso para pegar ---------------------------------------------------
@@ -140,8 +162,10 @@ def setup_paste() -> None:
         f.write("# Vozi: permite al usuario de la sesión activa crear un teclado virtual para pegar.\n")
         f.write(rule)
     try:
+        src = shlex.quote(f.name)
+        dst = shlex.quote(str(UDEV_RULE))
         _run_as_root(
-            f"modprobe uinput; install -m 0644 {f.name} {UDEV_RULE} && udevadm control --reload-rules"
+            f"modprobe uinput; install -m 0644 {src} {dst} && udevadm control --reload-rules"
             " && udevadm trigger --action=change --name-match=uinput --settle"
         )
     finally:
@@ -150,8 +174,11 @@ def setup_paste() -> None:
 
 def remove_paste() -> None:
     if UDEV_RULE.exists():
-        _run_as_root(f"rm -f {UDEV_RULE} && udevadm control --reload-rules"
-                     " && udevadm trigger --action=change --name-match=uinput --settle")
+        dst = shlex.quote(str(UDEV_RULE))
+        _run_as_root(
+            f"rm -f {dst} && udevadm control --reload-rules"
+            " && udevadm trigger --action=change --name-match=uinput --settle"
+        )
 
 
 def enable_paste_in_config(enabled: bool) -> None:

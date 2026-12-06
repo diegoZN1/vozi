@@ -42,7 +42,7 @@ def client(cmd: str) -> int:
         if not sys.stdout.isatty():  # lanzado desde el atajo: avisar en pantalla
             import subprocess
 
-            subprocess.run(["notify-send", "--app-name=Vozi", "--icon=dialog-error", "Vozi", msg])
+            subprocess.run(["notify-send", "--app-name=Vozi", "--icon=dialog-error", "Vozi", msg], check=False)
         return 1
 
 
@@ -117,25 +117,22 @@ def cmd_daemon(args) -> int:
 
 
 def cmd_install(args) -> int:
-    from . import config, install
+    from . import config, engine, install
 
     path = config.write_default()
     cfg = config.load()
     print(f"Configuración: {path}")
 
-    if "/" not in cfg.model:
-        print(f"Comprobando el modelo '{cfg.model}' (la primera vez se descarga)…")
-        from faster_whisper.utils import download_model
-
-        download_model(cfg.model)
+    print(f"Comprobando el modelo '{cfg.model}' (la primera vez se descarga)…")
+    engine.download_model(cfg)
 
     install.install_service()
     print(f"Servicio instalado y en marcha ({install.UNIT_FILE})")
 
     warnings = install.install_shortcuts({"toggle": args.key, "stop": args.stop_key})
-    if args.key:
+    if not warnings and args.key:
         print(f"Atajo {args.key}: grabar / terminar")
-    if args.stop_key:
+    if not warnings and args.stop_key:
         print(f"Atajo {args.stop_key}: terminar")
     for w in warnings:
         print(f"Aviso: {w}")
@@ -229,6 +226,7 @@ def cmd_config(args) -> int:
     import dataclasses
     import json
     import subprocess
+    import typing
 
     from . import config
 
@@ -237,32 +235,44 @@ def cmd_config(args) -> int:
         print(f"# {config.CONFIG_FILE}\n")
         print(config.CONFIG_FILE.read_text())
         return 0
-    types = {f.name: f.type for f in dataclasses.fields(config.Config)}
-    if args.key not in types or args.value is None:
-        print(f"Uso: vozi config <clave> <valor>. Claves: {', '.join(types)}", file=sys.stderr)
+    hints = typing.get_type_hints(config.Config)
+    if args.key not in hints or args.value is None:
+        print(f"Uso: vozi config <clave> <valor>. Claves: {', '.join(hints)}", file=sys.stderr)
         return 1
-    kind, value = types[args.key], args.value
-    if kind == "bool":
+    kind, value = hints[args.key], args.value
+    if kind is bool:
         if value.lower() not in ("true", "false", "sí", "si", "no"):
             print("Valor esperado: true o false", file=sys.stderr)
             return 1
-        value = "true" if value.lower() in ("true", "sí", "si") else "false"
-    elif kind == "int":
+        parsed = value.lower() in ("true", "sí", "si")
+        toml_value = "true" if parsed else "false"
+    elif kind is int:
         if not value.lstrip("-").isdigit():
             print("Valor esperado: un número entero", file=sys.stderr)
             return 1
+        parsed = int(value)
+        toml_value = value
     else:
-        value = json.dumps(value, ensure_ascii=False)
-    config.set_value(args.key, value)
-    print(f"{args.key} = {value}")
-    subprocess.run(["systemctl", "--user", "try-restart", "vozi"])
+        parsed = value
+        toml_value = json.dumps(value, ensure_ascii=False)
+
+    candidate = dataclasses.replace(config.load(), **{args.key: parsed})
+    try:
+        config.validate(candidate)
+    except ValueError as e:
+        print(f"Valor inválido para {args.key}: {e}", file=sys.stderr)
+        return 1
+
+    config.set_value(args.key, toml_value)
+    print(f"{args.key} = {toml_value}")
+    subprocess.run(["systemctl", "--user", "try-restart", "vozi"], check=False)
     return 0
 
 
 def cmd_restart(args) -> int:
     import subprocess
 
-    return subprocess.run(["systemctl", "--user", "restart", "vozi"]).returncode
+    return subprocess.run(["systemctl", "--user", "restart", "vozi"], check=False).returncode
 
 
 def cmd_logs(args) -> int:

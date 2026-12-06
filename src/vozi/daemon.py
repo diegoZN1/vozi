@@ -14,35 +14,31 @@ import socket
 import threading
 import time
 
-import numpy as np
-
 from . import SOCKET_PATH
+from .audio import QUIET_DBFS, SAMPLE_RATE, level_dbfs
 from .config import Config
-from .engine import SAMPLE_RATE, Engine, trim_memory
+from .engine import Engine, trim_memory
 from .feedback import Feedback
 from .output import Output
-from .recorder import Recorder, to_float
+from .recorder import AudioBuffer, Recorder, to_float
 
 log = logging.getLogger(__name__)
 
 MIN_AUDIO_S = 0.3
 STREAM_POLL_S = 1.0
-QUIET_DBFS = -32  # por debajo, el micrófono casi no captó nada (la voz suele estar entre -25 y -5)
-
-
-def level_dbfs(audio: np.ndarray) -> float:
-    """Nivel de los sonidos más fuertes (percentil 99, para ignorar chasquidos sueltos)."""
-    return 20 * np.log10(max(float(np.percentile(np.abs(audio), 99)), 1e-6))
+STREAM_MIN_S = 10.0
+BYTES_PER_SAMPLE = 2  # PCM s16le
 
 
 class Session:
     """Una grabación. Mientras dura, lo ya dictado se transcribe por adelantado en cada pausa."""
 
-    def __init__(self, buffer: bytearray):
+    def __init__(self, buffer: AudioBuffer):
         self.buffer = buffer
         self.ended = threading.Event()
         self.texts: list[str] = []
         self.done = 0  # muestras ya transcritas
+        self.last_polled_bytes = 0
         self.thread: threading.Thread | None = None
 
 
@@ -69,10 +65,14 @@ class Daemon:
         if os.path.exists(SOCKET_PATH):
             try:
                 with socket.socket(socket.AF_UNIX) as probe:
+                    probe.settimeout(1)
                     probe.connect(SOCKET_PATH)
                 raise SystemExit("Vozi ya está corriendo.")
-            except ConnectionRefusedError:
-                os.unlink(SOCKET_PATH)
+            except (ConnectionRefusedError, FileNotFoundError, TimeoutError):
+                try:
+                    os.unlink(SOCKET_PATH)
+                except FileNotFoundError:
+                    pass
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(SOCKET_PATH)
@@ -205,12 +205,13 @@ class Daemon:
             self.rec_timer = None
 
     def _status(self) -> str:
-        if self.recorder.recording:
-            state = f"grabando ({time.monotonic() - self.rec_started:.0f}s)"
-        elif self.pending:
-            state = "transcribiendo"
-        else:
-            state = "listo"
+        with self.lock:
+            if self.recorder.recording:
+                state = f"grabando ({time.monotonic() - self.rec_started:.0f}s)"
+            elif self.pending:
+                state = "transcribiendo"
+            else:
+                state = "listo"
         model = f"{self.cfg.model} ({'cargado' if self.engine.loaded else 'no cargado'})"
         if self.output.keyboard:
             paste = "sí"
@@ -232,12 +233,24 @@ class Daemon:
 
     def _stream(self, session: Session) -> None:
         """Mientras se graba, transcribe hasta la última pausa para que al terminar quede poco."""
+        min_pending_bytes = int(STREAM_MIN_S * SAMPLE_RATE * BYTES_PER_SAMPLE)
+        min_delta_bytes = SAMPLE_RATE  # >= 0.5 s de audio s16le nuevo
         try:
             while not session.ended.wait(STREAM_POLL_S):
                 if not self.engine.loaded:
                     continue
-                audio = to_float(bytes(session.buffer))[session.done :]
-                cut = self.engine.find_cut(audio)
+                cur_bytes = len(session.buffer)
+                done_bytes = session.done * BYTES_PER_SAMPLE
+                if cur_bytes - session.last_polled_bytes < min_delta_bytes:
+                    continue
+                if cur_bytes - done_bytes < min_pending_bytes:
+                    continue
+                raw = session.buffer.slice_bytes(done_bytes)
+                session.last_polled_bytes = cur_bytes
+                audio = to_float(raw)
+                if session.ended.is_set():
+                    break
+                cut = self.engine.find_cut(audio, min_s=STREAM_MIN_S)
                 if cut and not session.ended.is_set():
                     t = time.perf_counter()
                     text = self.engine.transcribe(audio[:cut], context=" ".join(session.texts))
@@ -265,7 +278,8 @@ class Daemon:
 
     def _process(self, session: Session, audio) -> None:
         t = time.perf_counter()
-        session.thread.join()  # si estaba adelantando un tramo, esperar a que acabe
+        if session.thread:
+            session.thread.join()  # si estaba adelantando un tramo, esperar a que acabe
         rest = audio[session.done :]
         texts = list(session.texts)
         if len(rest) >= MIN_AUDIO_S * SAMPLE_RATE:
@@ -296,9 +310,10 @@ class Daemon:
         limit = self.cfg.unload_after_min * 60
         while True:
             time.sleep(30)
-            idle = time.monotonic() - self.engine.last_used
-            if self.engine.loaded and idle > limit and not self.recorder.recording and not self.pending:
-                self.engine.unload()
+            with self.lock:
+                busy = self.recorder.recording or self.pending > 0
+            if not busy:
+                self.engine.unload_if_idle(limit)
 
     def _error(self, msg: str) -> None:
         log.error(msg)

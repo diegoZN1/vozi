@@ -176,7 +176,7 @@ class Feedback:
             fn, args = self._jobs.get()
             try:
                 fn(*args)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — el hilo de avisos no debe morir por un fallo puntual
                 log.debug("Aviso fallido: %s", e)
 
     def _notify(self, title: str, body: str, icon: str, error: bool) -> None:
@@ -184,6 +184,6 @@ class Feedback:
                "--transient", f"--urgency={'normal' if error else 'low'}"]
         if self._nid:
             cmd.append(f"--replace-id={self._nid}")
-        out = subprocess.run([*cmd, title, body[:300]], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run([*cmd, title, body[:300]], check=False, capture_output=True, text=True, timeout=5).stdout
         if out.strip().isdigit():
             self._nid = int(out.strip())

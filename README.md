@@ -1,30 +1,43 @@
 # Vozi
 
 Dictado por voz **local** para Linux: pulsas **F8**, hablas, pulsas **F8** (o **F9**) otra vez y el texto
-queda en el portapapeles, o se pega solo en la ventana activa. Funciona con el modelo de reconocimiento de voz
-Whisper (vía [faster-whisper](https://github.com/SYSTRAN/faster-whisper)) en tu computadora, sin enviar audio a internet.
+queda en el portapapeles, o se pega solo en la ventana activa. Funciona 100 % en tu computadora con
+**NVIDIA Parakeet TDT 0.6B v3** (vía [onnx-asr](https://github.com/istupakov/onnx-asr), por defecto) o
+**Whisper** (vía [faster-whisper](https://github.com/SYSTRAN/faster-whisper)), sin enviar audio a internet.
 
-Pensado para Fedora con GNOME en Wayland, pero funciona en cualquier distro con PipeWire.
+Pensado para Linux con PipeWire y Wayland (GNOME, KDE, Hyprland, Sway).
 
-## Qué lo hace rápido y ligero
+## Qué lo hace rápido y preciso
 
-- **Sin usarlo no hace nada:** el servicio queda dormido esperando en un socket.
-- **El micrófono se abre solo mientras grabas** (`pw-record`).
-- **Atajo nativo de GNOME:** responde al instante, sin permisos de root.
-- **El texto llega casi en cuanto terminas de hablar**, aunque el dictado sea largo.
+- **Sin usarlo no hace nada:** el servicio queda dormido esperando en un socket Unix.
+- **El micrófono se abre solo mientras grabas** (`pw-record --raw`).
+- **Preprocesado de audio limpio:** antes del VAD o del modelo, aplica un filtro pasa-altos (~50–90 Hz) para quitar
+  zumbidos de escritorio/ventilador y normaliza la ganancia si hablas bajo; si Silero VAD descarta voz audible,
+  reintenta automáticamente sin recortar.
+- **Motor híbrido (`parakeet-v3` o `faster-whisper`):**
+  - **`parakeet-v3` (por defecto):** modelo no autorregresivo TDT INT8 en ONNX Runtime para 25 idiomas europeos
+    (español e inglés incluidos). Puntúa y capitaliza de forma nativa y no sufre las alucinaciones en silencios
+    propias de la ventana fija de 30 s de Whisper.
+  - **`faster-whisper` (`small`, `medium`, `large-v3-turbo`):** útil si necesitas otros idiomas (99+ soportados),
+    `initial_prompt` personalizado o máxima precisión sin importar la latencia. Incluye encoder de longitud dinámica
+    para modelos ligeros y reintento con ventana completa si detecta repetición o baja confianza.
+- **Transcripción anticipada:** mientras sigues hablando, cada pausa natural (>10 s acumulados) se transcribe en
+  segundo plano para que al terminar solo quede la última frase.
+- **Portapapeles respetuoso en Wayland:** al usar pegado automático sincroniza la selección antes de enviar teclas
+  y opcionalmente (`restore_clipboard = true`) restaura tu portapapeles previo (texto o imagen).
 
-Dos técnicas lo hacen posible:
+## Rendimiento medido (CPU)
 
-1. **Encoder de longitud dinámica.** Whisper siempre procesa una ventana de 30 s aunque hables 4 s, y el encoder es
-   casi todo el costo. Aquí se le pasa solo el audio con voz (tras quitar silencios con VAD)
-   más 1 s de margen: entre 5 y 10 veces menos trabajo. Si el resultado parece una alucinación,
-   se repite con la ventana completa.
-2. **Transcripción anticipada.** Mientras sigues hablando, cada vez que haces una pausa natural lo ya dictado
-   se transcribe en segundo plano. Al terminar solo queda procesar la última frase, así que un dictado largo
-   responde igual de rápido que uno corto.
+Benchmark real en **Intel Core i5-1345U** (12 hilos, sin GPU dedicada, `compute_type = "int8"`), dictando en español
+mexicano con términos técnicos (`GitHub`, `pytest`, `Cloudflare`, `Wayland`, `PipeWire`, `PostgreSQL`):
 
-Además: el modelo se carga una vez y se queda en memoria (con una inferencia de calentamiento), no se consulta
-Hugging Face en cada arranque y se devuelve al sistema la memoria temporal de cada inferencia.
+| Modelo | Carga en caché | RAM pico | Latencia (clips 5–16 s) | RTF | WER técnico | Cuándo elegirlo |
+|---|---|---|---|---|---|---|
+| **`parakeet-v3`** *(por defecto)* | 3.43 s | 1.54 GB | **0.72 – 1.42 s** | **0.09 – 0.15** | **13 – 19 %** | Mejor equilibrio velocidad / precisión |
+| `small` (Whisper) | **1.11 s** | **626 MB** | 0.50 – 1.54 s | 0.09 – 0.11 | 24 – 26 % | Equipos con poca RAM (<8 GB) |
+| `large-v3-turbo` (Whisper) | 12.14 s | 2.32 GB | 8.86 – 9.46 s | 0.57 – 1.88 | **8 – 10 %** | Máxima precisión en CPU sin prisa |
+
+*(RTF = tiempo de procesamiento / duración del audio; menor es más rápido).*
 
 ## Instalación
 
@@ -35,14 +48,21 @@ cd vozi
 ```
 
 El instalador:
-- instala con `dnf` lo que falte (`pipewire-utils`, `wl-clipboard`, `libnotify`, `uv`);
-- instala `vozi` en `~/.local/bin` con `uv` (aislado; no toca el Python del sistema);
-- descarga el modelo la primera vez (~480 MB, en `~/.cache/huggingface`);
-- crea el servicio de usuario `vozi.service`, que arranca con tu sesión;
-- añade los atajos **F8** (grabar/terminar) y **F9** (terminar) en GNOME, sin tocar tus otros atajos.
+- detecta `dnf` (Fedora), `apt` (Debian/Ubuntu), `pacman` (Arch) o `zypper` (openSUSE) e instala lo que falte
+  (`pipewire-utils`, `wl-clipboard`, `libnotify`, `uv`);
+- instala `vozi` aislado en `~/.local/bin` con `uv` (Python 3.12–3.14);
+- descarga el modelo configurado en `~/.cache/huggingface` la primera vez;
+- crea y arranca el servicio de usuario `vozi.service` (`systemd`);
+- en GNOME añade los atajos **F8** (grabar/terminar) y **F9** (terminar).
 
-Otras teclas: `./install.sh --key '<Super>h' --stop-key ''` (formato de GNOME; `''` = sin atajo).
-También puedes cambiarlas en *Configuración → Teclado → Atajos personalizados*.
+Si usas **KDE, Hyprland o Sway**, el instalador continúa sin error y solo debes asignar en tu escritorio un atajo
+global al comando:
+
+```text
+~/.local/bin/vozi toggle
+```
+
+Otras teclas en GNOME: `./install.sh --key '<Super>h' --stop-key ''` (`''` = sin atajo).
 
 ### Pegado automático (opcional)
 
@@ -52,19 +72,18 @@ Por defecto el texto se copia al portapapeles. Para que además se pegue solo do
 vozi setup-paste
 ```
 
-En Wayland una app no puede enviar teclas a otras ventanas. Vozi crea un teclado virtual (`/dev/uinput`)
-que pulsa **Shift+Insert**, una combinación que pega en navegadores, editores y también en terminales.
-Para eso se instala una regla udev que da a tu sesión acceso a `/dev/uinput` (pide tu contraseña una vez).
-Ten en cuenta que ese permiso deja que cualquier programa de tu sesión simule teclas, igual que `ydotool`.
-Para quitarlo: `vozi setup-paste --off`.
+En Wayland una app no puede enviar teclas a otras ventanas. Vozi crea un teclado virtual (`/dev/uinput`) que pulsa
+**Shift+Insert** (funciona en navegadores, editores y terminales). Si quieres además restaurar tu portapapeles anterior
+tras pegar, activa `vozi config restore_clipboard true`. Para configurarlo se instala una regla udev que da acceso de
+tu sesión a `/dev/uinput` (pide contraseña una vez). Para quitarlo: `vozi setup-paste --off`.
 
 ## Uso
 
 | Acción | Cómo |
 |---|---|
-| Empezar a dictar | **F8**: suena una burbuja que sube y GNOME muestra el ícono del micrófono |
+| Empezar a dictar | **F8**: suena una burbuja que sube y el sistema muestra el ícono del micrófono |
 | Terminar | **F8** o **F9**: suena una burbuja que baja mientras se transcribe |
-| Texto listo | suena un doble *pop*: ya puedes pegar con Ctrl+V |
+| Texto listo | suena un doble *pop*: ya está pegado o listo en el portapapeles |
 | Cancelar | `vozi cancel` |
 | Ver estado | `vozi status` |
 | Último texto | `vozi last` |
@@ -72,16 +91,16 @@ Para quitarlo: `vozi setup-paste --off`.
 | Registro en vivo | `vozi logs` |
 | Probar con un archivo | `vozi transcribe audio.wav` |
 
-Sin configurar nada usa el micrófono predeterminado de GNOME (*Configuración → Sonido → Entrada*).
+Sin configurar nada usa el micrófono predeterminado de PipeWire / GNOME (*Configuración → Sonido → Entrada*).
 
 ### Sonidos
 
-Hay tres estilos, todos sintetizados en el momento (sin archivos de audio):
+Hay tres estilos, todos sintetizados en memoria (sin archivos de audio):
 
 | Estilo | Cómo suena |
 |---|---|
-| `burbuja` (por defecto) | burbujas suaves que suben y bajan, como en una app de mensajería |
-| `moderno` | notas de vidrio en quintas con un poco de reverb, como los sonidos de un teléfono actual |
+| `burbuja` *(por defecto)* | burbujas suaves que suben y bajan, como en una app de mensajería |
+| `moderno` | notas de vidrio en quintas con un poco de reverb |
 | `clasico` | pitidos simples |
 
 Escúchalos con `vozi sounds` y elige uno con `vozi config sound_theme moderno`.
@@ -89,38 +108,41 @@ Para silenciarlos: `vozi config sounds false`.
 
 ## Configuración
 
-`~/.config/vozi/config.toml`. Para verla: `vozi config`. Para cambiar una opción (se aplica sola):
-`vozi config <opción> <valor>`. Si editas el archivo a mano, después ejecuta `vozi restart`.
+`~/.config/vozi/config.toml`. Para verla: `vozi config`. Para cambiar una opción (valida antes de guardar y reinicia
+el servicio automáticamente): `vozi config <opción> <valor>`.
 
-| Opción | Por defecto | |
+| Opción | Por defecto | Descripción |
 |---|---|---|
-| `model` | `"small"` | `"large-v3-turbo"` es más preciso, pero ~3 veces más lento y usa ~2.5 GB de RAM |
-| `language` | `"es"` | `""` = detección automática |
-| `beam_size` | `1` | `5` es un poco más preciso y algo más lento |
-| `initial_prompt` | frase con puntuación | orienta el estilo; añade aquí nombres propios o términos técnicos |
-| `threads` | `0` | `0` = la mitad de los hilos del procesador (lo más rápido en CPUs híbridas) |
-| `unload_after_min` | `0` | libera la RAM tras N minutos sin uso; se recarga sola mientras hablas |
-| `input_device` | `""` | micrófono de PipeWire |
-| `paste` / `paste_keys` | `false` / `"shift+insert"` | pegado automático |
-| `sounds` / `sound_theme` | `true` / `"burbuja"` | sonidos al empezar, al terminar y con el texto listo |
-| `notifications` | `true` | notificaciones de escritorio |
+| `model` | `"parakeet-v3"` | `"parakeet-v3"`, `"small"`, `"medium"`, `"large-v3-turbo"` o ruta local |
+| `compute_type` | `"int8"` | `"int8"` o `"float32"` |
+| `language` | `"es"` | Idioma para Whisper (`""` = detección automática; Parakeet v3 autodetecta) |
+| `beam_size` | `1` | `1` a `5` (solo Whisper) |
+| `initial_prompt` | `""` | Contexto de jerga o nombres propios (solo Whisper) |
+| `vad` | `true` | Filtra silencios con Silero VAD (con reintento automático si hay voz suave) |
+| `threads` | `0` | `0` = la mitad de los hilos lógicos (óptimo en CPUs híbridas) |
+| `unload_after_min` | `0` | Libera la RAM tras N minutos sin uso; se recarga solo mientras hablas |
+| `input_device` | `""` | Micrófono de PipeWire (`vozi devices`) |
+| `paste` / `paste_keys` | `false` / `"shift+insert"` | Pegado automático (`ctrl+v`, `ctrl+shift+v`, `shift+insert`) |
+| `restore_clipboard` | `false` | Restaura lo que tenías en el portapapeles después de pegar (`true` para activar) |
+| `sounds` / `sound_theme` | `true` / `"burbuja"` | Sonidos de estado |
+| `notifications` | `true` | Notificaciones de escritorio |
 
 ## Solución de problemas
 
-- **F8 no hace nada:** `vozi status`. Si el servicio no corre: `systemctl --user restart vozi`
-  y revisa `vozi logs`. Si `status` funciona, revisa el atajo en *Configuración → Teclado*. En algunos
-  portátiles las teclas F hacen de teclas multimedia: prueba con Fn+F8 o elige otra tecla.
-- **Graba silencio:** comprueba el micrófono con `vozi devices` y el nivel de entrada en GNOME.
-- **No pega en una app concreta:** prueba con `vozi config paste_keys ctrl+v`. El texto siempre queda en el portapapeles.
+- **F8 no hace nada:** ejecuta `vozi status`. Si el servicio no corre: `systemctl --user restart vozi` y revisa
+  `vozi logs`. Si `status` funciona, revisa el atajo en *Configuración → Teclado* (en portátiles prueba `Fn+F8`).
+- **Graba silencio o dice "No se detectó voz":** comprueba el micrófono con `vozi devices` y el nivel de entrada en
+  GNOME/pavucontrol.
+- **No pega en una app concreta:** prueba `vozi config paste_keys ctrl+v`.
 
 ## Desinstalar
 
 ```bash
 vozi uninstall && uv tool uninstall vozi
-rm -rf ~/.config/vozi ~/.cache/huggingface/hub/models--Systran--faster-whisper-small   # opcional
+rm -rf ~/.config/vozi ~/.cache/huggingface/hub/models--*parakeet* ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
 ```
 
-## Licencia
+## Licencia y atribuciones
 
 [MIT](LICENSE): puedes usar, modificar y redistribuir el código, incluso con fines comerciales, conservando el
 aviso de copyright. Se ofrece sin garantía.
@@ -129,26 +151,28 @@ Componentes de terceros, todos con licencias permisivas:
 
 | Componente | Licencia |
 |---|---|
+| [onnx-asr](https://github.com/istupakov/onnx-asr) y ONNX Runtime | MIT |
+| [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (ONNX vía `istupakov/parakeet-tdt-0.6b-v3-onnx`) | CC-BY-4.0 |
 | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) y [CTranslate2](https://github.com/OpenNMT/CTranslate2) | MIT |
 | Modelos [Whisper](https://github.com/openai/whisper) de OpenAI (convertidos por SYSTRAN) | MIT |
-| [Silero VAD](https://github.com/snakers4/silero-vad) (incluido en faster-whisper) | MIT |
-| ONNX Runtime | MIT |
+| [Silero VAD](https://github.com/snakers4/silero-vad) | MIT |
 | NumPy, PyAV | BSD |
 | tokenizers, huggingface_hub | Apache-2.0 |
 
-Vozi no está afiliado con OpenAI ni respaldado por OpenAI. "Whisper" se menciona solo para indicar el modelo
-de reconocimiento de voz que utiliza.
+Vozi no está afiliado con NVIDIA ni con OpenAI.
 
 ## Estructura
 
-```
+```text
 src/vozi/
   cli.py       órdenes; las del atajo solo importan `socket` para responder en milisegundos
   daemon.py    servicio: socket Unix, estados y transcripción anticipada
-  engine.py    faster-whisper con encoder de longitud dinámica
-  recorder.py  grabación con pw-record (PipeWire)
-  output.py    portapapeles (wl-copy) y teclado virtual uinput para pegar
+  engine.py    motor híbrido (Parakeet TDT ONNX + faster-whisper)
+  audio.py     DSP ligero en NumPy: pasa-altos, normalización y nivel dBFS
+  recorder.py  grabación con pw-record --raw (PipeWire) y búfer thread-safe
+  output.py    portapapeles (wl-copy/wl-paste), restauración y teclado virtual uinput
   feedback.py  sonidos sintetizados (burbuja, moderno, clásico) y notificaciones
   install.py   servicio systemd, atajos de GNOME y regla udev
-  config.py    configuración TOML
+  config.py    configuración TOML y validación
+tests/         suite de pruebas unitarias con pytest
 ```
